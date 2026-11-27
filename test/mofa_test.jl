@@ -459,6 +459,101 @@ end
 	end
 end
 
+@testset "wide observation buffers are private and validated" begin
+	Random.seed!(78)
+	data = BigRiverEssence._mofa_preprocess([randn(9, 6), randn(9, 5)])
+	state, workspace = BigRiverEssence._mofa_initialize(data, 8; init = :custom, z_init = randn(9, 8))
+	@test isempty(workspace.observation_buffers)
+	push!(workspace.observation_buffers, zeros(11))
+	@test BigRiverEssence._mofa_check_parallel_scratch(workspace, 11, 8) === nothing
+	for buffers in ([zeros(10)], [zeros(11), zeros(11)])
+		bad = deepcopy(workspace)
+		empty!(bad.observation_buffers)
+		append!(bad.observation_buffers, buffers)
+		before = deepcopy(state)
+		@test_throws DimensionMismatch BigRiverEssence._mofa_update_weights!(data, state, bad)
+		@test_throws DimensionMismatch BigRiverEssence._mofa_update_factors!(data, state, bad)
+		@test state.z.mean == before.z.mean
+		@test all(state.w[m].mean == before.w[m].mean for m in eachindex(state.w))
+	end
+	bad = deepcopy(workspace)
+	empty!(bad.observation_buffers)
+	push!(bad.observation_buffers, vec(bad.coordinate_sums))
+	@test_throws ArgumentError BigRiverEssence._mofa_check_parallel_scratch(bad, 11, 8)
+	bad = deepcopy(workspace)
+	push!(bad.parallel_scratch, (bad.coordinate_sums, bad.factor_buffer))
+	push!(bad.parallel_scratch, (zeros(11, 9), zeros(8)))
+	push!(bad.observation_buffers, first(bad.observation_buffers))
+	@test_throws ArgumentError BigRiverEssence._mofa_check_parallel_scratch(bad, 11, 8)
+	# The explicit five-buffer constructor retains its previous calling convention.
+	manual = BigRiverEssence.MofaWorkspace(zeros(9), zeros(6), zeros(8), zeros(11, 9),
+		Tuple{Matrix{Float64},Vector{Float64}}[])
+	@test isempty(manual.observation_buffers)
+end
+
+@testset "wide cached fits preserve Gaussian and sparse coordinate updates" begin
+	Random.seed!(79)
+	n = 257
+	views = [randn(n, 1800), randn(n, 1300), randn(n, 1000)]
+	groups = [isodd(i) ? :a : :b for i in 1:n]
+	for X in views
+		X[4, :] .= NaN
+		X[1:2:end, 1] .= NaN
+		X[7, 3] = NaN
+	end
+	for k in (8, 20), (aw, az, sw) in ((false, false, false), (true, true, false), (true, true, true))
+		data = BigRiverEssence._mofa_preprocess(views; groups)
+		before_data = deepcopy(data)
+		cached, scratch = BigRiverEssence._mofa_initialize(data, k; init = :custom,
+			z_init = randn(n, k), w_init = [randn(size(X, 2), k) for X in views],
+			ard_weights = aw, ard_factors = az, spikeslab_weights = sw)
+		direct = deepcopy(cached)
+		uncached = BigRiverEssence.MofaWorkspace(zeros(n), zeros(1800), zeros(k), nothing)
+		@test length(scratch.observation_buffers) == max(1, length(scratch.parallel_scratch))
+		@test all(length(buffer) == 4100 for buffer in scratch.observation_buffers)
+		@test BigRiverEssence._mofa_check_parallel_scratch(scratch, 4100, k) === nothing
+		for sweep in 1:3
+			for (state, workspace) in ((cached, scratch), (direct, uncached))
+				BigRiverEssence._mofa_update_weights!(data, state, workspace)
+				BigRiverEssence._mofa_update_ard!(data, state; weights = true, factors = false)
+				BigRiverEssence._mofa_update_inclusions!(state)
+				BigRiverEssence._mofa_update_factors!(data, state, workspace)
+				BigRiverEssence._mofa_update_ard!(data, state; weights = false, factors = true)
+				BigRiverEssence._mofa_update_noise!(data, state, workspace)
+			end
+			for field in (:mean, :variance, :second_moment)
+				@test getfield(cached.z, field) ≈ getfield(direct.z, field) atol = tol_ord rtol = tol_ord
+				for m in eachindex(views)
+					@test getfield(cached.w[m], field) ≈ getfield(direct.w[m], field) atol = tol_ord rtol = tol_ord
+				end
+			end
+			for field in (:tau_shape, :tau_rate, :tau_mean, :tau_logmean), m in eachindex(views)
+				@test getfield(cached, field)[m] ≈ getfield(direct, field)[m] atol = tol_ord rtol = tol_ord
+			end
+			for field in (:alpha_w, :alpha_z, :theta_w, :spike_w)
+				a, b = getfield(cached, field), getfield(direct, field)
+				if a !== nothing
+					for (left, right) in (a isa AbstractVector ? zip(a, b) : ((a, b),)), parameter in fieldnames(typeof(left))
+						@test getfield(left, parameter) ≈ getfield(right, parameter) atol = tol_ord rtol = tol_ord
+					end
+				end
+			end
+			@test BigRiverEssence._mofa_elbo(data, cached, scratch; noise_updated = true).total ≈
+				BigRiverEssence._mofa_elbo(data, direct, uncached; noise_updated = true).total atol = tol_ord rtol = tol_ord
+		end
+		@test data.data == before_data.data
+		@test data.missing_mask == before_data.missing_mask
+		@test data.means == before_data.means
+		before = deepcopy(cached)
+		sums = scratch.coordinate_sums
+		@test BigRiverEssence._mofa_noise_sweep!(data, cached, @view(sums[1:n, 1]), @view(sums[1:n, 2]),
+			scratch.factor_buffer, 1:0) === cached
+		@test cached.tau_rate == before.tau_rate
+		bad = BigRiverEssence.MofaWorkspace(zeros(n), zeros(1800), zeros(k), zeros(n - 1, k + 1))
+		@test_throws DimensionMismatch BigRiverEssence._mofa_update_noise!(data, cached, bad)
+	end
+end
+
 @testset "Gaussian weights: hand-calculated one-factor update" begin
 	X = reshape([1.0, 3.0, 5.0], 3, 1)
 	d = BigRiverEssence._mofa_preprocess([X]; groups = [:b, :a, :b], center_groups = false)

@@ -17,6 +17,9 @@
 # contribution never needs to be subtracted from a large residual.
 # Large sweeps distribute independent loading/sample rows across Julia tasks,
 # each with private scratch and unchanged within-row coordinate arithmetic.
+# Wide sample updates gather observed rows once into private contiguous buffers.
+# Large noise updates reuse coordinate scratch for contiguous uncertainty terms
+# and independent feature columns, without a full reconstruction allocation.
 
 """
 	MofaData{T,L}
@@ -227,6 +230,10 @@ Internal reusable scratch buffers, allocated once by `_mofa_initialize`
 - `parallel_scratch::Vector{Tuple{Matrix{T},Vector{T}}}`: Independent suffix
   and coefficient buffers for large sweeps; empty for serial execution. The
   first pair reuses coordinate_sums and factor_buffer
+- `observation_buffers::Vector{Vector{T}}`: Optional length-max(n,sum(pᵢ)) row buffers,
+  one per active worker (one for serial execution). Wide cached factor sweeps
+  gather a sample once, encoding missing entries as NaN, instead of repeatedly
+  traversing strided data and packed masks for every coordinate
 
 Scratch is separate from model parameters and starts at zero. Prefix/suffix
 sums exclude the current coordinate without subtract/add-back cancellation.
@@ -238,6 +245,30 @@ struct MofaWorkspace{T}
 	factor_buffer::Vector{T}
 	coordinate_sums::Union{Nothing,Matrix{T}}
 	parallel_scratch::Vector{Tuple{Matrix{T},Vector{T}}}
+	observation_buffers::Vector{Vector{T}}
+end
+
+"""
+	MofaWorkspace(sample_buffer::Vector{T}, feature_buffer::Vector{T},
+		factor_buffer::Vector{T}, coordinate_sums::Union{Nothing,Matrix{T}},
+		parallel_scratch::Vector{Tuple{Matrix{T},Vector{T}}}) where {T}
+
+Construct MOFA scratch with explicitly supplied coordinate workers
+# Arguments
+- `sample_buffer::Vector{T}`: Length-n sample scratch, reused without copying
+- `feature_buffer::Vector{T}`: Feature scratch, reused without copying
+- `factor_buffer::Vector{T}`: Length-k coefficient scratch
+- `coordinate_sums::Union{Nothing,Matrix{T}}`: Optional serial prefix/suffix cache
+- `parallel_scratch::Vector{Tuple{Matrix{T},Vector{T}}}`: Independent worker caches
+# Value
+A `MofaWorkspace` reusing these arrays without observation row buffers.
+The initializer reserves row buffers separately for sufficiently wide views
+"""
+function MofaWorkspace(sample_buffer::Vector{T}, feature_buffer::Vector{T},
+	factor_buffer::Vector{T}, coordinate_sums::Union{Nothing,Matrix{T}},
+	parallel_scratch::Vector{Tuple{Matrix{T},Vector{T}}}) where {T}
+	return MofaWorkspace(sample_buffer, feature_buffer, factor_buffer, coordinate_sums,
+		parallel_scratch, Vector{T}[])
 end
 
 """
@@ -688,6 +719,9 @@ For k ≥ 8 and n*sum(pᵢ)*k ≥ 10^7, it reserves private scratch for up to
 min(Threads.nthreads(), n, sum(pᵢ), 8) workers. Single-threaded and smaller fits
 keep serial scratch only. The first worker reuses the serial suffix/coefficient
 buffers; extra workers add O(max(n,sum(pᵢ))*k) storage each
+For cached fits with at least 4096 features across views, it additionally
+reserves one max(n,sum(pᵢ))-entry observation row per active worker. This avoids
+repeated strided row and packed-mask reads without a transposed data matrix
 """
 function _mofa_initialize(data::MofaData{Float64}, k::Int; init::Symbol = :pca,
 	rng::AbstractRNG = Random.GLOBAL_RNG, z_init = nothing, w_init = nothing,
@@ -755,6 +789,13 @@ function _mofa_initialize(data::MofaData{Float64}, k::Int; init::Symbol = :pca,
 		push!(workspace.parallel_scratch, (sums, workspace.factor_buffer))
 		for _ in 2:nworkers
 			push!(workspace.parallel_scratch, (zeros(size(sums)), zeros(k)))
+		end
+	end
+	# A row is gathered once per sample, not once per coordinate. These bounded
+	# worker buffers avoid a transposed n-by-p copy and unpack masks only once.
+	if sums !== nothing && total_features >= 4096
+		for _ in 1:max(1, length(workspace.parallel_scratch))
+			push!(workspace.observation_buffers, zeros(max(n, total_features)))
 		end
 	end
 	return state, workspace
@@ -844,8 +885,10 @@ Validate private scratch before any parallel coordinate sweep
 # Value
 Nothing. Empty worker storage selects serial execution. Otherwise each worker
 must have sufficient storage and length-k coefficients, with no aliasing within
-or between workers. Throws a `DimensionMismatch` for insufficient storage or
-an `ArgumentError` for aliased worker arrays. No arrays are modified
+or between workers. Optional observation buffers must also have sufficient
+storage, one independent buffer per active worker (one in serial execution).
+Throws a `DimensionMismatch` for insufficient storage or an `ArgumentError`
+for aliased worker arrays. No arrays are modified
 """
 function _mofa_check_parallel_scratch(workspace::MofaWorkspace{Float64}, rows::Int, k::Int)
 	for worker in eachindex(workspace.parallel_scratch)
@@ -858,6 +901,29 @@ function _mofa_check_parallel_scratch(workspace::MofaWorkspace{Float64}, rows::I
 			(Base.mightalias(sums, other_sums) || Base.mightalias(factors, other_factors) ||
 				Base.mightalias(sums, other_factors) || Base.mightalias(factors, other_sums)) &&
 				throw(ArgumentError("MOFA workers require independent scratch"))
+		end
+	end
+	if !isempty(workspace.observation_buffers)
+		length(workspace.observation_buffers) == max(1, length(workspace.parallel_scratch)) ||
+			throw(DimensionMismatch("MOFA observation scratch requires one buffer per worker"))
+		for worker in eachindex(workspace.observation_buffers)
+			buffer = workspace.observation_buffers[worker]
+			length(buffer) >= rows ||
+				throw(DimensionMismatch("MOFA observation scratch must fit samples and features"))
+			for other in (workspace.sample_buffer, workspace.feature_buffer, workspace.factor_buffer)
+				Base.mightalias(buffer, other) && throw(ArgumentError("MOFA observation scratch must be independent"))
+			end
+			workspace.coordinate_sums === nothing ||
+				!Base.mightalias(buffer, workspace.coordinate_sums) ||
+				throw(ArgumentError("MOFA observation and coordinate scratch must not alias"))
+			for (sums, factors) in workspace.parallel_scratch
+				(Base.mightalias(buffer, sums) || Base.mightalias(buffer, factors)) &&
+					throw(ArgumentError("MOFA observation and worker scratch must not alias"))
+			end
+			for previous in 1:worker - 1
+				Base.mightalias(buffer, workspace.observation_buffers[previous]) &&
+					throw(ArgumentError("MOFA observation workers require independent buffers"))
+			end
 		end
 	end
 	return nothing
@@ -1081,7 +1147,8 @@ Perform one full-batch coordinate sweep over dense Gaussian sample-factor distri
   noise are held fixed
 - `workspace::MofaWorkspace{Float64}`: Reusable feature buffer of length at least
   max(pᵢ), length-k coefficients, and prefix/suffix scratch with sum(pᵢ) rows.
-  The scratch and coefficients are overwritten; the sample buffer is unused
+  Optional private observation rows gather wide inputs once per sample. Scratch
+  and coefficients are overwritten; the sample buffer is unused
 # Value
 The supplied state after one dense-factor sweep with zero-mean priors, equal
 view weights, and no stochastic damping. Prior precision A is the current
@@ -1142,20 +1209,23 @@ function _mofa_update_factors!(data::MofaData{Float64}, state::MofaState{Float64
 		throw(DimensionMismatch("MOFA factor coordinate scratch must fit all views and factors"))
 	_mofa_check_parallel_scratch(workspace, max(n, sum(size(Y, 2) for Y in data.data)), k)
 	if isempty(workspace.parallel_scratch)
-		_mofa_factor_sweep!(data, state, workspace.feature_buffer, workspace.factor_buffer, sums, 1:n)
+		observations = isempty(workspace.observation_buffers) ? nothing : first(workspace.observation_buffers)
+		_mofa_factor_sweep!(data, state, workspace.feature_buffer, workspace.factor_buffer, sums, 1:n, observations)
 	else
 		nworkers = length(workspace.parallel_scratch)
 		Threads.@threads for worker in 1:nworkers
 			worker_sums, factors = workspace.parallel_scratch[worker]
 			samples = (div((worker - 1) * n, nworkers) + 1):div(worker * n, nworkers)
-			_mofa_factor_sweep!(data, state, workspace.feature_buffer, factors, worker_sums, samples)
+			worker_observations = isempty(workspace.observation_buffers) ? nothing : workspace.observation_buffers[worker]
+			_mofa_factor_sweep!(data, state, workspace.feature_buffer, factors, worker_sums, samples, worker_observations)
 		end
 	end
 	return state
 end
 
 """
-	_mofa_factor_sweep!(data, state, feature_buffer, factors, sums, samples)
+	_mofa_factor_sweep!(data, state, feature_buffer, factors, sums, samples,
+		observations = nothing)
 
 Update a disjoint range of factor rows after `_mofa_update_factors!` validation
 # Arguments
@@ -1165,6 +1235,8 @@ Update a disjoint range of factor rows after `_mofa_update_factors!` validation
 - `factors::Vector{Float64}`: Private length-k coefficient scratch
 - `sums::Union{Nothing,Matrix{Float64}}`: Private validated prefix/suffix scratch
 - `samples::UnitRange{Int}`: Disjoint sample rows assigned to this sweep
+- `observations::Union{Nothing,Vector{Float64}}`: Optional private row scratch
+  for all views, populated once per sample; NaN marks excluded observations
 # Value
 The updated state. Dimensions/moments must already be validated. Concurrent calls
 must use disjoint sample ranges and independent coefficient/suffix buffers.
@@ -1173,11 +1245,21 @@ not read or write feature_buffer; weights and noise are read only
 """
 function _mofa_factor_sweep!(data::MofaData{Float64}, state::MofaState{Float64},
 	feature_buffer::Vector{Float64}, factors::Vector{Float64}, sums,
-	samples::UnitRange{Int})
+	samples::UnitRange{Int}, observations::Union{Nothing,Vector{Float64}} = nothing)
 	n, k = size(state.z.mean)
 	nviews = length(data.data)
 	@inbounds for i in samples
 		group = data.group_indices[i]
+		if observations !== nothing
+			offset = 0
+			for m in 1:nviews
+				Y, mask = data.data[m], data.missing_mask[m]
+				for j in axes(Y, 2)
+					observations[offset + j] = mask[i, j] ? NaN : Y[i, j]
+				end
+				offset += size(Y, 2)
+			end
+		end
 		for component in 1:k
 			factors[component] = state.z.mean[i, component]
 		end
@@ -1206,13 +1288,23 @@ function _mofa_factor_sweep!(data::MofaData{Float64}, state::MofaState{Float64},
 							numerator += noise * W.mean[j, component] * (Y[i, j] - prediction[j])
 						end
 					end
-				else
+				elseif observations === nothing
 					@inbounds @simd for j in 1:p
 						if !mask[i, j]
 							noise = tau[group, j]
 							precision += noise * W.second_moment[j, component]
 							other = sums[offset + j, 1] + sums[offset + j, component + 1]
 							numerator += noise * W.mean[j, component] * (Y[i, j] - other)
+						end
+					end
+				else
+					@inbounds @simd for j in 1:p
+						y = observations[offset + j]
+						if !isnan(y)
+							noise = tau[group, j]
+							precision += noise * W.second_moment[j, component]
+							other = sums[offset + j, 1] + sums[offset + j, component + 1]
+							numerator += noise * W.mean[j, component] * (y - other)
 						end
 					end
 				end
@@ -1291,7 +1383,8 @@ Update Gaussian group-by-feature Gamma noise posteriors in one full-batch sweep
 - `state::MofaState{Float64}`: Current factor/effective-loading moments and
   positive noise-prior shape/rate; only the noise posterior and caches change
 - `workspace::MofaWorkspace{Float64}`: Length-n sample and length-k factor
-  buffers, overwritten; no full reconstruction or residual matrix is stored
+  buffers, overwritten; cached wide fits reuse coordinate columns for private
+  prediction/error scratch. No full reconstruction or residual matrix is stored
 # Value
 The supplied state with shape = prior_shape + observed_count/2 and rate =
 prior_rate + expected_squared_error/2. Expected error includes uncertainty:
@@ -1301,6 +1394,10 @@ effective weights. Entirely missing group/feature blocks retain their priors.
 Refreshes both E[τ] and E[log τ]. Throws a `DimensionMismatch` for invalid
 dimensions or an `ArgumentError` for invalid moments/priors or nonfinite
 statistics. Numeric failure may leave part of the noise state updated
+Cached fits with n*sum(pᵢ) ≥ 10^6 vectorize uncertainty terms over samples;
+when private workers are available they process disjoint feature columns.
+Within each column, group accumulation retains sample order. Worker numeric
+exceptions are wrapped by Julia's thread scheduler; no rollback is attempted
 """
 function _mofa_update_noise!(data::MofaData{Float64}, state::MofaState{Float64},
 	workspace::MofaWorkspace{Float64})
@@ -1317,6 +1414,30 @@ function _mofa_update_noise!(data::MofaData{Float64}, state::MofaState{Float64},
 		p = size(data.data[m], 2)
 		size(state.tau_shape[m]) == size(state.tau_rate[m]) == size(state.tau_mean[m]) == size(state.tau_logmean[m]) == (G, p) ||
 			throw(DimensionMismatch("noise posterior dimensions must match groups and features"))
+	end
+	# At larger ranks the existing coordinate cache also supplies independent
+	# prediction/error columns. No reconstruction-sized allocation is needed.
+	if workspace.coordinate_sums !== nothing && Float64(n) * sum(size(Y, 2) for Y in data.data) >= 1e6
+		size(workspace.coordinate_sums, 1) >= n && size(workspace.coordinate_sums, 2) >= 2 ||
+			throw(DimensionMismatch("MOFA noise coordinate scratch must fit samples and two columns"))
+		total_features = sum(size(Y, 2) for Y in data.data)
+		_mofa_check_parallel_scratch(workspace, max(n, total_features), k)
+		if isempty(workspace.parallel_scratch)
+			sums = workspace.coordinate_sums
+			_mofa_noise_sweep!(data, state, @view(sums[1:n, 1]), @view(sums[1:n, 2]),
+				workspace.factor_buffer, 1:total_features)
+		else
+			nworkers = length(workspace.parallel_scratch)
+			Threads.@threads for worker in 1:nworkers
+				worker_sums, worker_factors = workspace.parallel_scratch[worker]
+				features = (div((worker - 1) * total_features, nworkers) + 1):div(worker * total_features, nworkers)
+				_mofa_noise_sweep!(data, state, @view(worker_sums[1:n, 1]), @view(worker_sums[1:n, 2]), worker_factors, features)
+			end
+		end
+		for m in 1:M
+			_mofa_gamma_moments!(state.tau_mean[m], state.tau_logmean[m], state.tau_shape[m], state.tau_rate[m])
+		end
+		return state
 	end
 	@inbounds for m in 1:M
 		Y, mask, W = data.data[m], data.missing_mask[m], state.w[m]
@@ -1342,6 +1463,68 @@ function _mofa_update_noise!(data::MofaData{Float64}, state::MofaState{Float64},
 			end
 		end
 		_mofa_gamma_moments!(state.tau_mean[m], state.tau_logmean[m], state.tau_shape[m], state.tau_rate[m])
+	end
+	return state
+end
+
+"""
+	_mofa_noise_sweep!(data, state, prediction, errors, factors, features)
+
+Update independent noise columns using contiguous uncertainty accumulation
+# Arguments
+- `data::MofaData{Float64}`: Validated observations, masks, and sample groups
+- `state::MofaState{Float64}`: Posterior with current factor/loading moments;
+  only noise shapes and rates in the assigned feature range are overwritten
+- `prediction::AbstractVector{Float64}`: Private length-n prediction scratch
+- `errors::AbstractVector{Float64}`: Private length-n expected-error scratch
+- `factors::Vector{Float64}`: Private length-k loading coefficients
+- `features::UnitRange{Int}`: Disjoint columns across concatenated views
+# Value
+The supplied state, with noise shapes/rates refreshed for the selected columns.
+Accumulates residual² followed by each coordinate's nonnegative uncertainty
+term in order, vectorizing over samples rather than striding over coordinates.
+Observed samples then contribute to each group's posterior in row order.
+Callers validate dimensions, priors, moments, and independent scratch. Gamma
+expectations are refreshed by the caller after every worker has completed.
+Throws an `ArgumentError` if an observed expected error is nonfinite
+"""
+function _mofa_noise_sweep!(data::MofaData{Float64}, state::MofaState{Float64},
+	prediction::AbstractVector{Float64}, errors::AbstractVector{Float64},
+	factors::Vector{Float64}, features::UnitRange{Int})
+	n, k = size(state.z.mean)
+	offset = 0
+	@inbounds for m in eachindex(data.data)
+		Y, mask, W = data.data[m], data.missing_mask[m], state.w[m]
+		p = size(Y, 2)
+		for j in max(1, first(features) - offset):min(p, last(features) - offset)
+			for component in 1:k
+				factors[component] = W.mean[j, component]
+			end
+			_mofa_predict!(prediction, state.z.mean, factors)
+			@simd for i in 1:n
+				residual = Y[i, j] - prediction[i]
+				errors[i] = residual * residual
+			end
+			for component in 1:k
+				second, variance = W.second_moment[j, component], W.variance[j, component]
+				@simd for i in 1:n
+					errors[i] += state.z.variance[i, component] * second + state.z.mean[i, component]^2 * variance
+				end
+			end
+			for g in axes(state.tau_shape[m], 1)
+				state.tau_shape[m][g, j] = state.tau_prior_shape
+				state.tau_rate[m][g, j] = state.tau_prior_rate
+			end
+			for i in 1:n
+				mask[i, j] && continue
+				error = errors[i]
+				isfinite(error) || throw(ArgumentError("expected MOFA reconstruction error must be finite"))
+				g = data.group_indices[i]
+				state.tau_shape[m][g, j] += 0.5
+				state.tau_rate[m][g, j] += 0.5 * error
+			end
+		end
+		offset += p
 	end
 	return state
 end

@@ -44,10 +44,22 @@ change their arithmetic. Small problems and single-threaded Julia use the
 serial path. Additional workers trade a little extra scratch memory and task
 allocation for speed; this is not an allocation-free parallel implementation.
 
+For cached fits with at least 4,096 features across views, each active worker
+also has a reusable `max(n, sum(pᵢ))`-entry row buffer. Each sample's observed
+values and missingness are gathered once, then reused for all coordinate
+updates. This avoids repeatedly traversing widely spaced matrix entries and
+packed missing-value masks. It does not allocate a transposed data matrix or
+impute missing observations; missing positions are marked only in scratch.
+
 To make four Julia threads available, start Julia with `julia --threads=4`
 (or set `JULIA_NUM_THREADS=4` before starting Julia). Changing BLAS thread counts
 alone does not enable these Julia worker tasks. The solver does not change
-either global thread setting. Noise and diagnostic calculations remain serial.
+either global thread setting. For cached fits with `n * sum(pᵢ) ≥ 10^6`, noise
+updates reuse two coordinate-scratch columns per worker for prediction and
+expected-error vectors. Uncertainty is accumulated over contiguous samples;
+available workers process disjoint feature columns. This retains the
+nonnegative expected-error formula and group-wise sample accumulation order
+without storing a full reconstruction. Diagnostic calculations remain serial.
 
 ## The dataset
 
