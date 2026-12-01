@@ -172,21 +172,21 @@ end
 
 
 @testset "random initialization & RNG behavior" begin
-	rng12 = StableRNG(12)
 	d = BigRiverEssence._mofa_preprocess(
 		[reshape(collect(1.0:6.0), 6, 1)]
 	)
 
-	draws = randn(rng12, 6, 2)
+	draws = randn(StableRNG(12), 6, 2)
 	expected = 2 .* (draws .- minimum(draws, dims = 1)) ./
 		(maximum(draws, dims = 1) .- minimum(draws, dims = 1)) .- 1
 
 	s1, _ = BigRiverEssence._mofa_initialize(
-		d, 2; init = :random, rng = rng12
+		d, 2; init = :random, rng = StableRNG(12)
 	)
 	@test s1.z.mean ≈ expected atol = tol_ord
 
 	# Identically seeded RNGs produce identical initialization.
+	rng12 = StableRNG(12)
 	s2, _ = BigRiverEssence._mofa_initialize(
 		d, 2; init = :random, rng = rng12
 	)
@@ -199,23 +199,25 @@ end
 	)
 	@test s3.z.mean != s2.z.mean
 
-	# An explicitly supplied RNG must not consume the global RNG sequence.
-	rng21 = StableRNG(21)
-
-	next_global = rand(rng21)
+	# An explicitly supplied RNG must not consume the global RNG.
+	Random.seed!(21)
+	next_global = rand()
+	Random.seed!(21)
 	s4, _ = BigRiverEssence._mofa_initialize(
-		d, 2; init = :random, rng = rng21
+		d, 2; init = :random, rng = StableRNG(21)
 	)
 	@test rand() == next_global
 	@test size(s4.z.mean) == (6, 2)
 
 	# PCA initialization must not consume the supplied RNG.
-	next_stable = rand(rng21)
+	rng21 = StableRNG(21)
+	next_stable = rand(StableRNG(21))
 	BigRiverEssence._mofa_initialize(d, 1; rng = rng21)
 	@test rand(rng21) == next_stable
 
 	# PCA initialization must not consume the global RNG either.
-	BigRiverEssence._mofa_initialize(d, 1; rng = rng21)
+	Random.seed!(21)
+	BigRiverEssence._mofa_initialize(d, 1)
 	@test rand() == next_global
 end
 
