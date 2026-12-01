@@ -3,7 +3,7 @@ using Aqua
 using MultivariateStats: MultivariateStats
 using BigRiverEssence
 using Test
-using LinearAlgebra, Statistics, Random, DelimitedFiles
+using LinearAlgebra, Statistics, Random, DelimitedFiles, StableRNGs
 
 # ── shared tolerances ───────────────────────────────────────────────────────
 # Each is a DIFFERENCE magnitude (smaller = stricter). Use directly as a bound
