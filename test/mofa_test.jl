@@ -170,31 +170,52 @@ end
 	end
 end
 
+
 @testset "random initialization & RNG behavior" begin
-	d = BigRiverEssence._mofa_preprocess([reshape(collect(1.0:6.0), 6, 1)])
-	Random.seed!(12)
-	draws = randn(6, 2)
+	rng12 = StableRNG(12)
+	d = BigRiverEssence._mofa_preprocess(
+		[reshape(collect(1.0:6.0), 6, 1)]
+	)
+
+	draws = randn(rng12, 6, 2)
 	expected = 2 .* (draws .- minimum(draws, dims = 1)) ./
 		(maximum(draws, dims = 1) .- minimum(draws, dims = 1)) .- 1
-	Random.seed!(12)
-	s1, _ = BigRiverEssence._mofa_initialize(d, 2; init = :random)
+
+	s1, _ = BigRiverEssence._mofa_initialize(
+		d, 2; init = :random, rng = rng12
+	)
 	@test s1.z.mean ≈ expected atol = tol_ord
-	Random.seed!(12)
-	s2, _ = BigRiverEssence._mofa_initialize(d, 2; init = :random)
+
+	# Identically seeded RNGs produce identical initialization.
+	s2, _ = BigRiverEssence._mofa_initialize(
+		d, 2; init = :random, rng = rng12
+	)
 	@test s1.z.mean == s2.z.mean
 	@test s1.z.second_moment == s2.z.second_moment
-	s3, _ = BigRiverEssence._mofa_initialize(d, 2; init = :random)
+
+	# Reusing the RNG advances its sequence.
+	s3, _ = BigRiverEssence._mofa_initialize(
+		d, 2; init = :random, rng = rng12
+	)
 	@test s3.z.mean != s2.z.mean
+
 	# An explicitly supplied RNG must not consume the global RNG sequence.
-	Random.seed!(21)
-	next_global = rand()
-	Random.seed!(21)
-	s4, _ = BigRiverEssence._mofa_initialize(d, 2; init = :random, rng = MersenneTwister(12))
+	rng21 = StableRNG(21)
+
+	next_global = rand(rng21)
+	s4, _ = BigRiverEssence._mofa_initialize(
+		d, 2; init = :random, rng = rng21
+	)
 	@test rand() == next_global
 	@test size(s4.z.mean) == (6, 2)
-	# PCA initialization does not draw random numbers.
-	Random.seed!(21)
-	BigRiverEssence._mofa_initialize(d, 1)
+
+	# PCA initialization must not consume the supplied RNG.
+	next_stable = rand(rng21)
+	BigRiverEssence._mofa_initialize(d, 1; rng = rng21)
+	@test rand(rng21) == next_stable
+
+	# PCA initialization must not consume the global RNG either.
+	BigRiverEssence._mofa_initialize(d, 1; rng = rng21)
 	@test rand() == next_global
 end
 
